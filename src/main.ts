@@ -2,6 +2,7 @@ import "./style.css";
 import { formatUnits, parseUnits, erc20Abi, type Address, type WalletClient } from "viem";
 import { buildCreateAmmoraV4Launch, classifyAmmoraV4ExactInputFill, parseAmmoraV4LaunchCreatedReceipt, planCreateAmmoraV4Config, parseAmmoraV4ConfigCreatedReceipt } from "@ammora-protocol/sdk";
 import { DEFAULT_CONFIG_ID, TEMPLATE_CONFIG_ID, LAUNCH_FACTORY, CONFIG_REGISTRY, LAUNCH_LIST_LIMIT, PROJECT_NAME, PROJECT_TAGLINE, SLIPPAGE_BPS, WETH, CHAIN_ID } from "./config";
+const wethAbi = [{ type: "function", name: "deposit", stateMutability: "payable", inputs: [], outputs: [] }, { type: "function", name: "withdraw", stateMutability: "nonpayable", inputs: [{ name: "wad", type: "uint256" }], outputs: [] }] as const;
 import {
   addrLink, configProblem, connectWallet, curveClient, curveState, ensureAllowance, ethereum, fetchLaunches, nextConfigId,
   parseMetadata, publicClient, readConfig, sendTx, short, STATUS_LABEL, tokenInfo, txLink, waitOk, giwaSepolia, type Launch,
@@ -188,6 +189,9 @@ async function openLaunch(l: Launch) {
     const md = parseMetadata(l.metadataURI);
     const quoteSym = s.quoteToken.toLowerCase() === WETH.toLowerCase() ? "WETH" : (await tokenInfo(s.quoteToken)).symbol;
     const qDec = (await tokenInfo(s.quoteToken)).decimals;
+    // When the curve's quote token is WETH, users trade with plain GIWA ETH: the site wraps/unwraps automatically.
+    const nativeQ = quoteSym === "WETH";
+    const paySym = nativeQ ? "ETH" : quoteSym;
     body.innerHTML = `
       <h3>${esc(t.name)} <span class="muted">$${esc(t.symbol)}</span></h3>
       ${md.description ? `<p class="muted">${esc(md.description)}</p>` : ""}
@@ -205,11 +209,11 @@ async function openLaunch(l: Launch) {
       ${s.status === 1 ? `
       <div class="trade card">
         <div class="seg"><button data-side="buy" class="active">Buy</button><button data-side="sell">Sell</button></div>
-        <label><span id="t-label">You pay (${quoteSym})</span><input id="t-amt" inputmode="decimal" placeholder="0.0001" /></label>
+        <label><span id="t-label">You pay (${paySym})</span><input id="t-amt" inputmode="decimal" placeholder="0.0001" /></label>
         <div id="t-quote" class="note">Enter an amount to get a live quote.</div>
         <div id="t-bal" class="muted small"></div>
         <button id="t-go" class="btn primary wide">Buy</button>
-        <button id="t-wrap" class="btn ghost wide sm">Wrap ETH → WETH</button>
+        ${nativeQ ? "" : `<button id="t-wrap" class="btn ghost wide sm">Wrap ETH → WETH</button>`}
         <div id="t-status" class="status"></div>
       </div>` : `<div class="note">${s.status === 3 ? "This token has graduated to an Ammora AMM pool. Curve trading is closed." : "Curve trading is not open."}</div>`}
     `;
@@ -218,7 +222,7 @@ async function openLaunch(l: Launch) {
     const amt = $<HTMLInputElement>("#t-amt");
     const inDec = () => (side === "buy" ? qDec : t.decimals);
     const inToken = () => (side === "buy" ? s.quoteToken : l.token);
-    const outLabel = () => (side === "buy" ? t.symbol : quoteSym);
+    const outLabel = () => (side === "buy" ? t.symbol : paySym);
     const refreshBal = async () => {
       if (!account) { $("#t-bal").textContent = "Connect wallet to see balances."; return; }
       const [eth, qb, bb] = await Promise.all([
@@ -226,13 +230,15 @@ async function openLaunch(l: Launch) {
         publicClient.readContract({ address: s.quoteToken, abi: erc20Abi, functionName: "balanceOf", args: [account] }),
         publicClient.readContract({ address: l.token, abi: erc20Abi, functionName: "balanceOf", args: [account] }),
       ]);
-      $("#t-bal").textContent = `Balance: ${fmt(eth, 18)} ETH · ${fmt(qb, qDec)} ${quoteSym} · ${fmt(bb, t.decimals)} ${t.symbol}`;
+      $("#t-bal").textContent = nativeQ
+        ? `Balance: ${fmt(eth, 18)} ETH${qb > 0n ? ` (+ ${fmt(qb, qDec)} WETH, used first)` : ""} · ${fmt(bb, t.decimals)} ${t.symbol}`
+        : `Balance: ${fmt(eth, 18)} ETH · ${fmt(qb, qDec)} ${quoteSym} · ${fmt(bb, t.decimals)} ${t.symbol}`;
     };
     refreshBal();
     body.querySelectorAll<HTMLButtonElement>(".seg button").forEach((b) => b.addEventListener("click", () => {
       side = b.dataset.side as any;
       body.querySelectorAll(".seg button").forEach((x) => x.classList.toggle("active", x === b));
-      $("#t-label").textContent = side === "buy" ? `You pay (${quoteSym})` : `You sell (${t.symbol})`;
+      $("#t-label").textContent = side === "buy" ? `You pay (${paySym})` : `You sell (${t.symbol})`;
       $("#t-go").textContent = side === "buy" ? "Buy" : "Sell";
       amt.value = ""; $("#t-quote").textContent = "Enter an amount to get a live quote.";
     }));
@@ -265,7 +271,21 @@ async function openLaunch(l: Launch) {
         if (!r) return status("Enter an amount.");
         if (r.fill.kind === "partial" || r.fill.kind === "terminal-dust") return status(`<span class="err">This order can't be filled safely right now (${r.fill.kind}).</span>`);
         const bal = await publicClient.readContract({ address: inToken(), abi: erc20Abi, functionName: "balanceOf", args: [a] });
-        if (bal < r.amount) return status(`<span class="err">Insufficient ${side === "buy" ? quoteSym : t.symbol} balance.${side === "buy" && quoteSym === "WETH" ? " Use “Wrap ETH → WETH” first." : ""}</span>`);
+        if (side === "buy" && nativeQ && bal < r.amount) {
+          // Pay with ETH: wrap only the missing part into WETH first.
+          const need = r.amount - bal;
+          const eth = await publicClient.getBalance({ address: a });
+          if (eth < need) return status(`<span class="err">Insufficient ETH balance (need ${fmt(need, 18)} ETH plus gas).</span>`);
+          status("Step 1/3: converting ETH for the trade… confirm in your wallet");
+          const wh = await w.writeContract({ account: a, chain: giwaSepolia, address: WETH, abi: wethAbi, functionName: "deposit", value: need });
+          await waitOk(wh);
+          for (let i = 0; i < 10; i++) {
+            const nb = await publicClient.readContract({ address: WETH, abi: erc20Abi, functionName: "balanceOf", args: [a] });
+            if (nb >= r.amount) break;
+            await new Promise((res) => setTimeout(res, 2000));
+          }
+        } else if (bal < r.amount) return status(`<span class="err">Insufficient ${side === "buy" ? paySym : t.symbol} balance.</span>`);
+        const wethBefore = side === "sell" && nativeQ ? await publicClient.readContract({ address: WETH, abi: erc20Abi, functionName: "balanceOf", args: [a] }) : 0n;
         const plan = await cc.planSwapExactInput({
           includedAmountIn: r.amount, baseForQuote: side === "sell", allowPartialFill: r.fill.allowPartialFill,
           slippageBps: SLIPPAGE_BPS, recipient: a, deadline: BigInt(Math.floor(Date.now() / 1000) + 600),
@@ -275,11 +295,25 @@ async function openLaunch(l: Launch) {
         const hash = await sendTx(w, a, plan.transaction);
         status(`Submitted… <a target="_blank" rel="noopener" href="${txLink(hash)}">view tx</a>`);
         await waitOk(hash);
+        if (side === "sell" && nativeQ) {
+          // Turn the WETH received back into plain ETH.
+          let got = 0n;
+          for (let i = 0; i < 10 && got === 0n; i++) {
+            const after = await publicClient.readContract({ address: WETH, abi: erc20Abi, functionName: "balanceOf", args: [a] });
+            got = after > wethBefore ? after - wethBefore : 0n;
+            if (got === 0n) await new Promise((res) => setTimeout(res, 2000));
+          }
+          if (got > 0n) {
+            status("Sold ✓ · converting WETH back to ETH… confirm in your wallet");
+            const uh = await w.writeContract({ account: a, chain: giwaSepolia, address: WETH, abi: wethAbi, functionName: "withdraw", args: [got] });
+            await waitOk(uh);
+          }
+        }
         status(`✓ Swap confirmed · <a target="_blank" rel="noopener" href="${txLink(hash)}">view tx</a>`);
         refreshBal();
       } catch (e) { status(`<span class="err">${errMsg(e)}</span>`); }
     });
-    $("#t-wrap").addEventListener("click", async () => {
+    if (!nativeQ) $("#t-wrap").addEventListener("click", async () => {
       try {
         const { w, a } = await requireWallet();
         const v = prompt("How much ETH to wrap into WETH?", "0.001");
