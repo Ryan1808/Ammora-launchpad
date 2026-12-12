@@ -1,7 +1,7 @@
 import "./style.css";
 import { formatUnits, parseUnits, erc20Abi, type Address, type WalletClient } from "viem";
 import { buildCreateAmmoraV4Launch, classifyAmmoraV4ExactInputFill, parseAmmoraV4LaunchCreatedReceipt, planCreateAmmoraV4Config, parseAmmoraV4ConfigCreatedReceipt } from "@ammora-protocol/sdk";
-import { DEFAULT_CONFIG_ID, TEMPLATE_CONFIG_ID, LAUNCH_FACTORY, CONFIG_REGISTRY, LAUNCH_LIST_LIMIT, PROJECT_NAME, PROJECT_TAGLINE, SLIPPAGE_BPS, WETH, CHAIN_ID } from "./config";
+import { DEFAULT_CONFIG_ID, TEMPLATE_CONFIG_ID, LAUNCH_FACTORY, CONFIG_REGISTRY, LAUNCH_LIST_LIMIT, PROJECT_NAME, PROJECT_TAGLINE, SLIPPAGE_BPS, WETH, CHAIN_ID, EXPLORER_URL } from "./config";
 const wethAbi = [{ type: "function", name: "deposit", stateMutability: "payable", inputs: [], outputs: [] }, { type: "function", name: "withdraw", stateMutability: "nonpayable", inputs: [{ name: "wad", type: "uint256" }], outputs: [] }] as const;
 import {
   addrLink, configProblem, connectWallet, curveClient, curveState, ensureAllowance, ethereum, fetchLaunches, nextConfigId,
@@ -30,6 +30,7 @@ $("#app").innerHTML = `
 <nav class="tabs">
   <button data-tab="explore" class="active">Explore</button>
   <button data-tab="create">Create Token</button>
+  <button data-tab="profile">Profile</button>
   <button data-tab="about">About</button>
 </nav>
 <main>
@@ -38,6 +39,11 @@ $("#app").innerHTML = `
     <div class="row-head"><h2>Recent launches</h2><button id="refresh" class="btn ghost sm">Refresh</button></div>
     <p class="muted" id="list-src"></p>
     <div id="launches" class="grid"><div class="skeleton">Loading live launches from GIWA Sepolia…</div></div>
+  </section>
+  <section id="tab-profile" hidden>
+    <div class="row-head"><h2>My tokens</h2><button id="p-refresh" class="btn ghost sm">Refresh</button></div>
+    <p class="muted" id="p-head">Connect your wallet to see the tokens you hold.</p>
+    <div id="p-list" class="grid"></div>
   </section>
   <section id="tab-create" hidden>
     <h2>Create a token</h2>
@@ -82,7 +88,8 @@ $("#app").innerHTML = `
 document.querySelectorAll<HTMLButtonElement>(".tabs button").forEach((b) =>
   b.addEventListener("click", () => {
     document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("active", x === b));
-    for (const t of ["explore", "create", "about"]) $(`#tab-${t}`).hidden = t !== b.dataset.tab;
+    for (const t of ["explore", "create", "profile", "about"]) $(`#tab-${t}`).hidden = t !== b.dataset.tab;
+    if (b.dataset.tab === "profile") loadProfile();
   }),
 );
 
@@ -96,6 +103,7 @@ $("#connect").addEventListener("click", async () => {
   try {
     ({ wallet, account } = await connectWallet());
     renderWallet();
+    if (!$("#tab-profile").hidden) loadProfile();
   } catch (e) { alert(String((e as any)?.message || e)); }
 });
 ethereum()?.on?.("accountsChanged", (a: Address[]) => { account = a[0] ?? null; if (!account) wallet = null; renderWallet(); });
@@ -173,12 +181,65 @@ async function loadLaunches() {
 }
 $("#refresh").addEventListener("click", () => { loadStats(); loadLaunches(); });
 
+
+// ---------- profile ----------
+let allLaunches: Launch[] | null = null;
+async function loadProfile() {
+  const head = $("#p-head"), box = $("#p-list");
+  if (!account) { head.textContent = "Connect your wallet to see the tokens you hold."; box.innerHTML = `<button id="p-connect" class="btn primary">Connect Wallet</button>`; $("#p-connect").addEventListener("click", async () => { try { await requireWallet(); loadProfile(); } catch (e) { alert(errMsg(e)); } }); return; }
+  const a = account;
+  head.innerHTML = `Wallet <a target="_blank" rel="noopener" href="${addrLink(a)}">${short(a)}</a> · loading…`;
+  box.innerHTML = `<div class="skeleton">Loading your tokens…</div>`;
+  try {
+    if (!allLaunches) allLaunches = (await fetchLaunches(300)).launches;
+    const byToken = new Map(allLaunches.map((l) => [l.token.toLowerCase(), l]));
+    const eth = await publicClient.getBalance({ address: a });
+    let held: { l: Launch; bal: bigint; sym: string; name: string; dec: number }[] = [];
+    try {
+      const res = await fetch(`${EXPLORER_URL}/api/v2/addresses/${a}/token-balances`);
+      if (!res.ok) throw new Error("explorer " + res.status);
+      const items: any[] = await res.json();
+      for (const it of items) {
+        const addr = String(it.token?.address_hash || "").toLowerCase();
+        const l = byToken.get(addr); const bal = BigInt(it.value || "0");
+        if (l && bal > 0n) held.push({ l, bal, sym: it.token.symbol, name: it.token.name, dec: Number(it.token.decimals || 18) });
+      }
+    } catch {
+      // Fallback: read balances of known launches over RPC.
+      const bals = await Promise.all(allLaunches.map((l) => publicClient.readContract({ address: l.token, abi: erc20Abi, functionName: "balanceOf", args: [a] }).catch(() => 0n)));
+      for (let i = 0; i < allLaunches.length; i++) if (bals[i] > 0n) { const t = await tokenInfo(allLaunches[i].token); held.push({ l: allLaunches[i], bal: bals[i], sym: t.symbol, name: t.name, dec: t.decimals }); }
+    }
+    // Re-read exact balances on-chain (explorer can lag a few blocks).
+    held = await Promise.all(held.map(async (h) => ({ ...h, bal: await publicClient.readContract({ address: h.l.token, abi: erc20Abi, functionName: "balanceOf", args: [a] }).catch(() => h.bal) })));
+    held = held.filter((h) => h.bal > 0n);
+    head.innerHTML = `Wallet <a target="_blank" rel="noopener" href="${addrLink(a)}">${short(a)}</a> · <b>${fmt(eth, 18)} ETH</b> · ${held.length} launch token${held.length === 1 ? "" : "s"}`;
+    if (!held.length) { box.innerHTML = `<div class="skeleton">You don't hold any launch tokens yet. Buy one from Explore.</div>`; return; }
+    box.innerHTML = held.map((h, i) => `
+      <div class="card holding">
+        <div class="avatar">${esc(h.sym.slice(0, 2).toUpperCase())}</div>
+        <div class="meta"><b>${esc(h.name)}</b><small>${fmt(h.bal, h.dec)} $${esc(h.sym)}</small><small id="pv-${i}" class="muted">≈ … ETH</small></div>
+        <div class="acts"><button class="btn sm" data-open="${i}">Open</button><button class="btn sm primary" data-sell="${i}">Sell</button></div>
+      </div>`).join("");
+    box.querySelectorAll<HTMLButtonElement>("[data-open]").forEach((b) => b.addEventListener("click", () => openLaunch(held[+b.dataset.open!].l, "buy")));
+    box.querySelectorAll<HTMLButtonElement>("[data-sell]").forEach((b) => b.addEventListener("click", () => openLaunch(held[+b.dataset.sell!].l, "sell")));
+    held.forEach(async (h, i) => {
+      try {
+        const st = await curveState(h.l.curve);
+        if (st.status !== 1) { $(`#pv-${i}`).textContent = st.status === 3 ? "Graduated · trade on Ammora AMM" : (STATUS_LABEL[st.status] ?? ""); return; }
+        const q = await curveClient(h.l.curve).quoteExactInput(h.bal, true);
+        $(`#pv-${i}`).textContent = `≈ ${fmt(q.amountOut, 18)} ETH if sold now`;
+      } catch { $(`#pv-${i}`).textContent = ""; }
+    });
+  } catch (e) { box.innerHTML = `<div class="skeleton err">Could not load your tokens: ${errMsg(e)}</div>`; }
+}
+$("#p-refresh").addEventListener("click", () => { allLaunches = null; loadProfile(); });
+
 // ---------- launch detail ----------
 const modal = $("#modal");
 $("#m-close").addEventListener("click", () => (modal.hidden = true));
 modal.addEventListener("click", (e) => { if (e.target === modal) modal.hidden = true; });
 
-async function openLaunch(l: Launch) {
+async function openLaunch(l: Launch, startSide: "buy" | "sell" = "buy") {
   modal.hidden = false;
   const body = $("#m-body");
   body.innerHTML = `<div class="skeleton">Loading curve state…</div>`;
@@ -210,6 +271,7 @@ async function openLaunch(l: Launch) {
       <div class="trade card">
         <div class="seg"><button data-side="buy" class="active">Buy</button><button data-side="sell">Sell</button></div>
         <label><span id="t-label">You pay (${paySym})</span><input id="t-amt" inputmode="decimal" placeholder="0.0001" /></label>
+        <div class="pct"><button data-p="25">25%</button><button data-p="50">50%</button><button data-p="75">75%</button><button data-p="100">MAX</button></div>
         <div id="t-quote" class="note">Enter an amount to get a live quote.</div>
         <div id="t-bal" class="muted small"></div>
         <button id="t-go" class="btn primary wide">Buy</button>
@@ -235,12 +297,34 @@ async function openLaunch(l: Launch) {
         : `Balance: ${fmt(eth, 18)} ETH · ${fmt(qb, qDec)} ${quoteSym} · ${fmt(bb, t.decimals)} ${t.symbol}`;
     };
     refreshBal();
+    if (startSide === "sell") setTimeout(() => body.querySelector<HTMLButtonElement>('.seg button[data-side="sell"]')?.click(), 0);
     body.querySelectorAll<HTMLButtonElement>(".seg button").forEach((b) => b.addEventListener("click", () => {
       side = b.dataset.side as any;
       body.querySelectorAll(".seg button").forEach((x) => x.classList.toggle("active", x === b));
       $("#t-label").textContent = side === "buy" ? `You pay (${paySym})` : `You sell (${t.symbol})`;
       $("#t-go").textContent = side === "buy" ? "Buy" : "Sell";
       amt.value = ""; $("#t-quote").textContent = "Enter an amount to get a live quote.";
+    }));
+    // Quick-amount buttons: % of token balance when selling, % of spendable ETH (+WETH) when buying.
+    const GAS_RESERVE = parseUnits("0.0003", 18);
+    body.querySelectorAll<HTMLButtonElement>(".pct button").forEach((b) => b.addEventListener("click", async () => {
+      if (!account) { $("#t-status").innerHTML = `<span class="err">Connect wallet first.</span>`; return; }
+      const p = BigInt(b.dataset.p!);
+      let avail: bigint;
+      if (side === "sell") {
+        avail = await publicClient.readContract({ address: l.token, abi: erc20Abi, functionName: "balanceOf", args: [account] });
+      } else {
+        const qb = await publicClient.readContract({ address: s.quoteToken, abi: erc20Abi, functionName: "balanceOf", args: [account] });
+        if (nativeQ) {
+          const eth = await publicClient.getBalance({ address: account });
+          avail = qb + (eth > GAS_RESERVE ? eth - GAS_RESERVE : 0n);
+        } else avail = qb;
+      }
+      const v = (avail * p) / 100n;
+      if (v <= 0n) { $("#t-status").innerHTML = `<span class="err">No ${side === "sell" ? t.symbol : paySym} balance to use.</span>`; return; }
+      $("#t-status").textContent = "";
+      amt.value = formatUnits(v, inDec());
+      amt.dispatchEvent(new Event("input"));
     }));
     let timer: number | undefined;
     const quote = async () => {
@@ -311,6 +395,7 @@ async function openLaunch(l: Launch) {
         }
         status(`✓ Swap confirmed · <a target="_blank" rel="noopener" href="${txLink(hash)}">view tx</a>`);
         refreshBal();
+        if (!$("#tab-profile").hidden) loadProfile();
       } catch (e) { status(`<span class="err">${errMsg(e)}</span>`); }
     });
     if (!nativeQ) $("#t-wrap").addEventListener("click", async () => {

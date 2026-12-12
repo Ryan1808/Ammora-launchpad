@@ -81,3 +81,13 @@ footer { text-align: center; color: var(--muted); padding: 28px 0 22px; font-siz
   .brand small { max-width: 46vw; }
   .btn { padding: 9px 12px; }
 }
+
+.pct { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+.pct button { border: 1px solid var(--line); background: var(--bg); color: var(--text); padding: 7px 0; border-radius: 9px; font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
+.pct button:active { background: var(--panel2); }
+
+.holding { display: grid; grid-template-columns: 44px 1fr auto; gap: 10px; align-items: center; }
+.holding .meta { min-width: 0; }
+.holding .meta b, .holding .meta small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.holding .meta small { color: var(--muted); }
+.holding .acts { display: flex; flex-direction: column; gap: 6px; }
