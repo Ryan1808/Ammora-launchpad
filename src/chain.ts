@@ -87,7 +87,11 @@ export async function connectWallet(): Promise<{ wallet: WalletClient; account: 
 export async function sendTx(wallet: WalletClient, account: Address, tx: { to: Address; data: Hex; value?: bigint }): Promise<Hex> {
   const chainId = await wallet.getChainId();
   if (chainId !== CHAIN_ID) await ensureGiwaChain();
-  await publicClient.call({ account, to: tx.to, data: tx.data, value: tx.value ?? 0n });
+  // GIWA RPC nodes can lag a few seconds behind (e.g. right after an approve), so retry the simulation briefly.
+  for (let i = 0; ; i++) {
+    try { await publicClient.call({ account, to: tx.to, data: tx.data, value: tx.value ?? 0n }); break; }
+    catch (e) { if (i >= 5) throw e; await new Promise((r) => setTimeout(r, 2500)); }
+  }
   return wallet.sendTransaction({ account, chain: giwaSepolia, to: tx.to, data: tx.data, value: tx.value ?? 0n });
 }
 
@@ -103,6 +107,12 @@ export async function ensureAllowance(wallet: WalletClient, account: Address, to
   onStatus("Menyetujui token (approve)… konfirmasi di wallet");
   const hash = await wallet.writeContract({ account, chain: giwaSepolia, address: token, abi: erc20Abi, functionName: "approve", args: [spender, amount] });
   await waitOk(hash);
+  // Wait until the RPC actually reports the new allowance before simulating the swap.
+  for (let i = 0; i < 10; i++) {
+    const now = await publicClient.readContract({ address: token, abi: erc20Abi, functionName: "allowance", args: [account, spender] });
+    if (now >= amount) return;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
 }
 
 // ---------- launches ----------
